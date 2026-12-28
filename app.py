@@ -318,6 +318,17 @@ def verify_credentials(email, password):
         pass
     return None
 
+def is_admin(uid):
+    """Return True only if Firestore confirms the admin role. Any failure denies access."""
+    db = get_db()
+    if not db or not uid:
+        return False
+    try:
+        doc = db.collection('users').document(uid).collection('_meta').document('auth').get()
+        return doc.exists and (doc.to_dict() or {}).get('role') == 'admin'
+    except Exception:
+        return False
+
 def save_prefs(uid, goal_n, goal_a, food_l):
     db = get_db()
     if not db:
@@ -514,6 +525,38 @@ def gen_advisory(df, budget, goal_n="", goal_a=0, inc_f=0, exp_f=0):
 
     return tips[:3]
 
+# ─── PDF REPORT ─────────────────────────────────────────────────────────────────
+def create_pdf(df):
+    """Build a PDF transaction report. The caller falls back to CSV if this raises."""
+    if FPDF is None:
+        raise RuntimeError("fpdf2 is not installed")
+
+    def clean(value):
+        # Built-in PDF fonts have no rupee sign or emoji
+        text = str(value).replace(CURRENCY, "Rs. ").replace("✅ ", "").replace("🚨 ", "")
+        return text.encode('latin-1', 'replace').decode('latin-1')
+
+    pdf = FPDF()
+    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf.add_page()
+    pdf.set_font("Helvetica", "B", 16)
+    pdf.cell(0, 10, "SmartSpend AI - Transaction Report")
+    pdf.ln(10)
+    pdf.set_font("Helvetica", size=9)
+    pdf.cell(0, 6, f"Generated {datetime.now():%d %b %Y} | {len(df)} transactions")
+    pdf.ln(10)
+
+    columns = ['date', 'description', 'category', 'type', 'amount', 'AI Status']
+    with pdf.table(col_widths=(22, 60, 28, 20, 34, 26)) as table:
+        header = table.row()
+        for name in ['Date', 'Description', 'Category', 'Type', 'Amount', 'AI status']:
+            header.cell(name)
+        for values in df[columns].itertuples(index=False):
+            row = table.row()
+            for value in values:
+                row.cell(clean(value))
+    return bytes(pdf.output())
+
 # ─── DEMO DATA ──────────────────────────────────────────────────────────────────
 def seed_90_days(uid):
     count = 0
@@ -665,13 +708,6 @@ if not st.session_state.prefs_loaded:
 
 # ─── SIDEBAR ───────────────────────────────────────────────────────────────────
 with st.sidebar:
-    # Temporary fix - Add this to the very top of your sidebar code
-    if st.sidebar.button("🔴 EMERGENCY DATA RESTORE"):
-        st.session_state.user = {'email': "dhirajbalchandani4@gmail.com"}
-        st.session_state.uid = "4qjeUit6Ozg7NUuWz2Onj7rxdZ93" # Your UID from the screenshot
-        st.session_state.is_pro = True
-        st.rerun()
-    
     st.title("💎 SmartSpend AI")
     page = st.sidebar.radio("Navigate", ["My Dashboard", "Admin Suite"])
 
@@ -742,21 +778,11 @@ with st.sidebar:
 
 # ─── ADMIN PAGE LOGIC (SEPARATE FROM SIDEBAR) ────────────────────────────────
 if page == "Admin Suite":
-    # Development Admin Override (for testing - replace with your email)
-    dev_email = "abc@gmail.com"  # Ensure there are no extra spaces here
-    if st.session_state.user and st.session_state.user.get('email') == dev_email:
-        pass  # Allow access for development
-    else:
-        # Security Check: Only admins can access
-        db = get_db()
-        if db:
-            meta_doc = db.collection('users').document(st.session_state.uid).collection('_meta').document('auth').get()
-            if meta_doc.exists:
-                role = meta_doc.to_dict().get('role', 'user')
-                if role != 'admin':
-                    st.error("🚫 Access Denied: Admin privileges required.")
-                    st.stop()
-    
+    # Only accounts confirmed as admin in Firestore can continue
+    if not is_admin(uid):
+        st.error("🚫 Access Denied: Admin privileges required.")
+        st.stop()
+
     st.title("👑 Global Administrator Suite")
     db = get_db()
     
@@ -893,10 +919,13 @@ with tab_ai:
             st.caption(f"🤖 Category model accuracy: {acc:.1%}")
 
         st.markdown("---")
-        st.subheader("📉 Income vs Expense: Historical Trend + May 2026 Forecast")
-
         df_ts = df.copy()
         df_ts['date'] = pd.to_datetime(df_ts['date'])
+        # The forecast is for the month after the latest transaction
+        next_period = df_ts['date'].max().to_period('M') + 1
+        forecast_label = next_period.strftime('%B %Y')
+        st.subheader(f"📉 Income vs Expense: Historical Trend + {forecast_label} Forecast")
+
         monthly_data = []
         for ttype in ['Income', 'Expense']:
             sub = df_ts[df_ts['type']==ttype]
@@ -912,13 +941,13 @@ with tab_ai:
                 sub = monthly_df[monthly_df['Type']==ttype]
                 fig.add_trace(go.Scatter(x=sub['Month'], y=sub['Amount'], mode='lines+markers',
                                          name=f'{ttype} Historical', line=dict(color=col, width=3)))
-            forecast_month = "May 2026"
+            forecast_month = str(next_period)
             fig.add_trace(go.Scatter(x=[forecast_month], y=[inc_f], mode='markers',
                                      name='Income Forecast', marker=dict(color='#00d4ff', size=12, symbol='star')))
             fig.add_trace(go.Scatter(x=[forecast_month], y=[exp_f], mode='markers',
                                      name='Expense Forecast', marker=dict(color='#ff4b4b', size=12, symbol='star')))
             fig.update_layout(
-                title="Historical Trend with May 2026 Projection",
+                title=f"Historical Trend with {forecast_label} Projection",
                 xaxis_title="Month", yaxis_title=f"Amount ({CURRENCY})",
                 template="plotly_dark", hovermode="x unified"
             )
